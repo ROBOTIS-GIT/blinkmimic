@@ -21,7 +21,8 @@ GOAL_Q_OFFSET = 15  # index of the joint positions q(f+1) in the goal vector (fi
 
 
 class MotionLib:
-    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays]):
+    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays],
+                 *, cache_bodies: bool = True):
         self.device = device
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
@@ -55,9 +56,9 @@ class MotionLib:
         cat = lambda xs: torch.cat(xs).to(device)  # noqa: E731
         self.root_p, self.root_R, self.root_v, self.root_w = cat(root_p), cat(root_R), cat(root_v), cat(root_w)
         self.q, self.qd = cat(jq), cat(jqd)
-        self.prepare_reference(lens, kin, chunk_size=65536)
+        self.prepare_reference(lens, kin, chunk_size=65536, cache_bodies=cache_bodies)
 
-    def prepare_reference(self, lengths, kin, *, chunk_size):
+    def prepare_reference(self, lengths, kin, *, chunk_size, cache_bodies=True):
         """Build timeline, kinematics and goal caches from the loaded reference tensors."""
         device = self.q.device
         self.clip_len = torch.tensor(lengths, device=device)
@@ -65,13 +66,15 @@ class MotionLib:
         self.clip_end = self.clip_start + self.clip_len - 1
         self.num_frames = sum(lengths)
         self.clip_id = torch.repeat_interleave(torch.arange(len(lengths), device=device), self.clip_len)
-        with torch.no_grad():
-            state = (self.root_p, self.root_R, self.root_v, self.root_w, self.q, self.qd)
-            chunks = [
-                kin.forward(*(value[start:start + chunk_size] for value in state))
-                for start in range(0, self.num_frames, chunk_size)
-            ]
-            self.body_p, self.body_R, self.body_v, self.body_w = (torch.cat(parts) for parts in zip(*chunks))
+        self.kin, self.fk_chunk, self.body_cached = kin, chunk_size, cache_bodies
+        if cache_bodies:
+            with torch.no_grad():
+                state = (self.root_p, self.root_R, self.root_v, self.root_w, self.q, self.qd)
+                chunks = [
+                    kin.forward(*(value[start:start + chunk_size] for value in state))
+                    for start in range(0, self.num_frames, chunk_size)
+                ]
+                self.body_p, self.body_R, self.body_v, self.body_w = (torch.cat(parts) for parts in zip(*chunks))
         # per-frame static goal parts: q, qd, root velocities in the root frame
         Rt = self.root_R.transpose(-1, -2)
         self.root_v_local = (Rt @ self.root_v.unsqueeze(-1)).squeeze(-1)
@@ -86,20 +89,36 @@ class MotionLib:
         self.frame_bin = torch.bucketize(torch.arange(self.num_frames, device=device), self.bin_start, right=True) - 1
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
+    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, *, cache_bodies: bool = True) -> MotionLib:
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
-        return MotionLib(files, kin, device, robot.load_motion)
+        return MotionLib(files, kin, device, robot.load_motion, cache_bodies=cache_bodies)
 
+    def body_state(self, frames: torch.Tensor):
+        """Tracked-body states, cached by default or computed for the requested frames."""
+        if self.body_cached:
+            return self.body_p[frames], self.body_R[frames], self.body_v[frames], self.body_w[frames]
+        return self.kin.forward(*self.ref_state(frames))
+
+    @torch.no_grad()
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the
         q-quantile of that foot's height in the clip) + margin, and horizontal speed below vmax. A fixed 4.5 cm
         threshold misses most stance frames of clips whose retargeted feet sit ~1 cm higher (LAFAN1 subject1:
         floor ~4.5 cm against ~3.5 cm for the others)."""
-        z, vh = self.body_p[:, feet, 2], self.body_v[:, feet, :2].norm(dim=-1)
+        if self.body_cached:
+            z, vh = self.body_p[:, feet, 2], self.body_v[:, feet, :2].norm(dim=-1)
+        else:
+            # Retain only foot heights/speeds, not a full-body cache, during calibration.
+            heights, speeds = [], []
+            for start in range(0, self.num_frames, self.fk_chunk):
+                frames = torch.arange(start, min(start + self.fk_chunk, self.num_frames), device=self.device)
+                bp, _, bv, _ = self.body_state(frames)
+                heights.append(bp[:, feet, 2])
+                speeds.append(bv[:, feet, :2].norm(dim=-1))
+            z, vh = torch.cat(heights), torch.cat(speeds)
         floor = torch.zeros_like(z)
-        for c in range(len(self.names)):
-            s = self.clip_id == c
-            floor[s] = z[s].quantile(q, dim=0)
+        for start, length in zip(self.clip_start.tolist(), self.clip_len.tolist()):
+            floor[start:start + length] = z[start:start + length].quantile(q, dim=0)
         self.ref_contact = ((z < floor + margin) & (vh < vmax)).float()
 
     def goal_dim(self, K: int) -> int:
