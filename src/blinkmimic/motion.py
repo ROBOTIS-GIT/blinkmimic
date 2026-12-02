@@ -77,8 +77,8 @@ class MotionLib:
         self.root_v_local = (Rt @ self.root_v.unsqueeze(-1)).squeeze(-1)
         self.root_w_local = (Rt @ self.root_w.unsqueeze(-1)).squeeze(-1)
         self.root_gz = self.root_R[:, 2, 2]  # -(projected gravity z) of the reference root: g_b = R^T (0,0,-1)
-        # 1 s bins
-        starts = [torch.arange(0, length, BIN_FRAMES, device=device) + start
+        # 1 s reset bins: every start must leave a next frame in the same clip.
+        starts = [torch.arange(0, length - 1, BIN_FRAMES, device=device) + start
                   for length, start in zip(lengths, self.clip_start)]
         self.bin_start = torch.cat(starts)
         self.bin_clip = self.clip_id[self.bin_start]
