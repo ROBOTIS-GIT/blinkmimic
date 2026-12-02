@@ -34,8 +34,13 @@ parser.add_argument("--dr_from", type=str, default=None, help="evaluate under th
 parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dynamics", "sensing"],
                     help="with --dr_from: take only its simulator randomization or only its sensing")
 parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
+parser.add_argument("--max_worlds", type=int, default=0,
+                    help="maximum concurrent evaluation worlds (0: original all-at-once evaluation); "
+                         "finished worlds take the next clip, including repeated rollouts")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
+if args.max_worlds < 0:
+    parser.error("--max_worlds must be nonnegative (0: no limit)")
 
 import dataclasses
 import re
@@ -89,6 +94,9 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
 C = len(motion.names)
 N = C * args.repeats
 clip_of = torch.arange(N, device=dev) % C
+W = min(args.max_worlds, N) if args.max_worlds else N
+if W < N and args.record:
+    parser.error("--record requires simultaneous trajectories; use --max_worlds 0 or evaluate fewer clips")
 
 
 @torch.no_grad()
@@ -101,6 +109,11 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                 dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
     pi.load_state_dict(ck["pi"])
     pi.eval()
+    if W < N:
+        from blinkmimic.evaluation import evaluate_queued
+
+        ret, failed = evaluate_queued(env, pi, motion, clip_of, K, Hh)
+        return evaluation_result(ret, failed)
     ids = torch.arange(N, device=dev)
     env.done_eval[:] = False
     env.failed_eval[:] = False
@@ -125,19 +138,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
-    clip_len = motion.clip_len[clip_of]
-    norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
-    norm_c = norm.view(args.repeats, C).mean(0)
-    fail_c = env.failed_eval.view(args.repeats, C).float().mean(0)
-    res = {
-        "norm_return": norm.mean().item(),
-        "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
-        "n_failed": int(env.failed_eval.sum().item()),
-        "fail_rate": env.failed_eval.float().mean().item(),
-        "failed": [motion.names[i] for i in (fail_c > 0).nonzero().flatten().tolist()],
-        "per_clip": {motion.names[i]: round(norm_c[i].item(), 4) for i in range(C)},
-        "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
-    }
+    res = evaluation_result(ret, env.failed_eval)
     if record:
         np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
@@ -145,8 +146,25 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     return res
 
 
+def evaluation_result(ret, failed):
+    clip_len = motion.clip_len[clip_of]
+    norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
+    norm_c = norm.view(args.repeats, C).mean(0)
+    fail_c = failed.view(args.repeats, C).float().mean(0)
+    res = {
+        "norm_return": norm.mean().item(),
+        "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
+        "n_failed": int(failed.sum().item()),
+        "fail_rate": failed.float().mean().item(),
+        "failed": [motion.names[i] for i in (fail_c > 0).nonzero().flatten().tolist()],
+        "per_clip": {motion.names[i]: round(norm_c[i].item(), 4) for i in range(C)},
+        "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
+    }
+    return res
+
+
 sim_cfg = make_sim(robot)
-env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None)
+env = TrackingSim(sim_cfg, W, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)
