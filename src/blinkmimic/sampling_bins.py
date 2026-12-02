@@ -49,3 +49,30 @@ def probe_distribution(failures, next_bin, window):
 def record_probe_failures(counts, bins, decay):
     counts.mul_(decay)
     counts.index_add_(0, bins, torch.ones_like(bins, dtype=counts.dtype))
+
+
+class ProbeCycle:
+    """Visit every tile once per shuffled cycle, using fixed-size simulator batches.
+
+    The last batch is padded for CUDA graph reuse; only its first ``count`` entries
+    are evaluated. A dedicated generator does not consume training random draws.
+    A new process starts a fresh cycle, including when resuming model weights.
+    """
+
+    def __init__(self, total, capacity, device, seed):
+        if not 0 < capacity < total:
+            raise ValueError("Probe cycle requires 0 < capacity < total")
+        self.total, self.capacity, self.device = total, capacity, device
+        self.generator = torch.Generator(device=device).manual_seed(seed)
+        self.cursor = total
+
+    def next(self):
+        if self.cursor == self.total:
+            self.order = torch.randperm(self.total, device=self.device, generator=self.generator)
+            self.cursor = 0
+        count = min(self.capacity, self.total - self.cursor)
+        indices = self.order[self.cursor:self.cursor + count]
+        self.cursor += count
+        if count < self.capacity:
+            indices = torch.cat((indices, indices[:1].expand(self.capacity - count)))
+        return indices, count

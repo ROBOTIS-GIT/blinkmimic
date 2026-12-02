@@ -87,6 +87,9 @@ parser.add_argument("--eprobe_share", type=float, default=0.0,
                          "--eprobe_tile frames of each clip, started a random lead in [--eprobe_lead_min, --eprobe_lead_max] "
                          "frames earlier on the reference")
 parser.add_argument("--eprobe_tile", type=int, default=300)
+parser.add_argument("--eprobe_max", type=int, default=0,
+                    help="maximum probe worlds (0: original full sweep). When limited, visit shuffled tiles in "
+                         "successive partial sweeps; decay is measured per full cycle. Resume starts a fresh cycle")
 parser.add_argument("--eprobe_lead_min", type=int, default=200)
 parser.add_argument("--eprobe_lead_max", type=int, default=450)
 parser.add_argument("--eprobe_every", type=int, default=250)
@@ -133,12 +136,14 @@ parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 args = parser.parse_args()
+if args.eprobe_max < 0:
+    parser.error("--eprobe_max must be nonnegative (0: no limit)")
 
 import torch
 
 from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
-from blinkmimic.sampling_bins import probe_distribution, record_probe_failures
+from blinkmimic.sampling_bins import ProbeCycle, probe_distribution, record_probe_failures
 from blinkmimic.env import PHYSICS_DT, TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
@@ -479,7 +484,13 @@ EPROBE = args.eprobe_share > 0  # --eprobe_share; off: code path and random stre
 if EPROBE:
     EP_TILE = torch.cat([torch.arange(int(motion.clip_start[c]), int(motion.clip_end[c]) - 1, args.eprobe_tile)
                          for c in range(len(motion.names))]).to(dev)  # fmt: skip
+    EP_TILE_ALL = EP_TILE
+    EP_CYCLE = (ProbeCycle(len(EP_TILE), args.eprobe_max, dev, args.seed + start_it)
+                if 0 < args.eprobe_max < len(EP_TILE) else None)
+    if EP_CYCLE is not None:
+        EP_TILE = EP_TILE[:args.eprobe_max]
     P_EP = len(EP_TILE)
+    EP_COUNT = P_EP
     assert pi_avg is not None, "--eprobe_share sweeps the EMA policy: needs --pi_ema"
     assert not args.eprobe_async or args.eprobe_graph, "--eprobe_async needs --eprobe_graph"
     EP_PI = copy.deepcopy(pi_avg.module) if args.eprobe_async else pi_avg.module  # sweep policy (async: a snapshot)
@@ -491,6 +502,8 @@ if EPROBE:
     _nxt = torch.arange(motion.num_bins, device=dev) + 1
     EP_NEXT = torch.where((_nxt < motion.num_bins) & (motion.bin_clip[_nxt.clamp(max=motion.num_bins - 1)] == motion.bin_clip), _nxt, _nxt - 1)
     print(f"--eprobe: {len(EP_TILE)} probe worlds (tiles of {args.eprobe_tile} frames)", flush=True)
+    if EP_CYCLE is not None:
+        print(f"--eprobe_max: rotating through {len(EP_TILE_ALL)} tiles; fresh shuffled cycle on startup/resume", flush=True)
 
 
 @torch.no_grad()
@@ -590,8 +603,12 @@ def eprobe_burst(it):
     """--eprobe_share: one sweep of deployed-policy rollouts (evaluation conditions, EMA policy) over all clips; first
     failures update EP_FAIL; the focus reset distribution of the training simulator becomes the failure weights spread over
     the --eprobe_win bins before each failure."""
+    global EP_TILE, EP_COUNT
     m, P = motion, P_EP
     t0 = time.time()
+    if EP_CYCLE is not None:
+        indices, EP_COUNT = EP_CYCLE.next()
+        EP_TILE = EP_TILE_ALL[indices]
     cid = m.clip_id[EP_TILE]
     lead = int(torch.randint(args.eprobe_lead_min, args.eprobe_lead_max + 1, (1,)))
     f0 = torch.maximum(EP_TILE - lead, m.clip_start[cid])
@@ -603,6 +620,9 @@ def eprobe_burst(it):
     penv.done_eval[:] = False
     penv.failed_eval[:] = False
     penv.reset(ids, f0)
+    # Padded worlds keep graph shapes fixed but must not contribute failures.
+    if EP_COUNT < P:
+        penv.done_eval[EP_COUNT:] = True
     if args.eprobe_async:
         avg = list(pi_avg.module.parameters()) + list(pi_avg.module.buffers())
         torch._foreach_copy_(list(EP_PI.parameters()) + list(EP_PI.buffers()), avg)
@@ -642,9 +662,13 @@ def eprobe_async_tick(launch):
 
 
 def eprobe_finish(it, lead, t0, fail_f):
-    m, P = motion, P_EP
+    m, P = motion, EP_COUNT
+    fail_f = fail_f[:P]
     fb = m.frame_bin[fail_f[fail_f >= 0]]
-    record_probe_failures(EP_FAIL, fb, args.eprobe_decay)
+    # Over one complete cycle the decay factors multiply to the original decay.
+    # Partial sweeps use different policy snapshots, so this remains an approximation.
+    decay = args.eprobe_decay if EP_CYCLE is None else args.eprobe_decay ** (P / len(EP_TILE_ALL))
+    record_probe_failures(EP_FAIL, fb, decay)
     if EP_FAIL.sum() > 0:
         env.set_focus(probe_distribution(EP_FAIL, EP_NEXT, args.eprobe_win), args.eprobe_share)
     nf = int((fail_f >= 0).sum())
