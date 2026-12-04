@@ -5,7 +5,8 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from .mdp import flatten_state, unflatten_state
+from .mdp import MAX_STEP_REWARD, flatten_state, unflatten_state
+from .motion import CONTROL_DT
 from .objective import actor_objective
 
 
@@ -83,6 +84,7 @@ class PolicyUpdateCfg:
     pi_ema: float
     no_sync: bool = False
     cuda_graph: bool = False
+    critic_value_cap: bool = False
 
 
 class PolicyLearner:
@@ -93,6 +95,12 @@ class PolicyLearner:
                  control_dt=None, compile_kernels=False, compile_bootstrap=False,
                  compile_critic=False, bounded_starts=False, keep_partial_minibatches=False, check_finite=False):
         self.cfg = cfg
+        self.value_cap = None
+        if cfg.critic_value_cap:
+            if not 0 <= cfg.gamma < 1:
+                raise ValueError("critic_value_cap requires 0 <= gamma < 1")
+            # The contact match and anti-slip terms each contribute at most one.
+            self.value_cap = (MAX_STEP_REWARD + max(cfg.contact_reward, 0.0) * 2 * CONTROL_DT) / (1 - cfg.gamma)
         self.pi, self.critic, self.wm = actor, critic, dynamics
         self.opt_pi, self.opt_v = actor_optimizer, critic_optimizer
         self.mdp, self.motion = mdp, motion
@@ -139,14 +147,18 @@ class PolicyLearner:
     def _reward_term(self, S, f, a, a_prev):
         return self.mdp.reward(S, f, a, a_prev, w_contact=self.cfg.contact_reward), self.mdp.soft_termination(S, f)
 
+    def _cap_value(self, value):
+        return value if self.value_cap is None else value.clamp(max=self.value_cap)
+
     def _gae_targets(self, V, rews, dones):
         """GAE(lambda) returns over the imagined transitions; V is (H+1, B), bootstrapped from V[-1]."""
+        V = self._cap_value(V)
         R = V[-1]
         targets = []
         for t in range(self.cfg.horizon - 1, -1, -1):
             R = rews[t] + self.cfg.gamma * (1 - dones[t]) * ((1 - self.cfg.lam) * V[t + 1] + self.cfg.lam * R)
             targets.append(R)
-        return torch.stack(targets[::-1])
+        return self._cap_value(torch.stack(targets[::-1]))
 
     def _critic_loss(self, X, Y):
         return ((self.critic(X) - Y) ** 2).mean()
@@ -277,7 +289,7 @@ class PolicyLearner:
             if clip_end is not None:
                 prior_frames = torch.stack([s["f"], *Fs[:-1]])
                 d = torch.where(prior_frames >= clip_end, 1.0, d)
-            v_boot = self.critic(self.bootstrap_input(S, f, xi_n, g))
+            v_boot = self._cap_value(self.critic(self.bootstrap_input(S, f, xi_n, g)))
             # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
             J, c_t, c = actor_objective(r, d, v_boot, self.cfg.gamma, loop_cumprod=self.cfg.cuda_graph)
             r_sum = (c_t * r).detach().sum(0)

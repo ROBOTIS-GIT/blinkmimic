@@ -38,6 +38,8 @@ parser.add_argument("--lam", type=float, default=0.95)
 parser.add_argument("--action_noise", type=float, default=0.1)
 parser.add_argument("--critic_epochs", type=int, default=5)
 parser.add_argument("--critic_minibatches", type=int, default=4)
+parser.add_argument("--critic_value_cap", action="store_true",
+                    help="cap GAE values/targets and actor bootstrap at the maximum discounted reward; default: off")
 # ---- InstantTrack options (defaults reproduce SuperMimic) ----
 parser.add_argument("--wm_hidden", type=str, default="2048,2048,2048", help="world-model MLP widths")
 parser.add_argument("--enc_hidden", type=str, default="2048,1024,512,256", help="motion-encoder MLP widths")
@@ -305,6 +307,8 @@ policy_learner = PolicyLearner(
     sensing=pipe, control_dt=CONTROL_DT, compile_kernels=True,
     compile_bootstrap=args.compile_more, compile_critic=args.fused_adam,
 )
+if policy_learner.value_cap is not None:
+    print(f"critic value cap: {policy_learner.value_cap:.6g}", flush=True)
 
 
 def wm_update():
