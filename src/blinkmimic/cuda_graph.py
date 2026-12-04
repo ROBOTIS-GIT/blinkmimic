@@ -25,6 +25,9 @@ class Graphed:
             return self.fn()
         self.calls += 1
         if self.calls <= self.warmup:
+            if self.calls == 1:
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()  # release unused eager allocations before the first side-stream warmup
             side = self.warmup_stream
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):

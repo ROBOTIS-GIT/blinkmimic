@@ -1,10 +1,12 @@
 """The extracted update wrapper must stay import-safe and preserve its lifecycle."""
 
 from contextlib import contextmanager, nullcontext
+import ast
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import torch
 
@@ -56,7 +58,7 @@ def test_ready_warmup_capture_replay_and_output_cloning(monkeypatch):
     monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
     monkeypatch.setattr(torch.cuda, "graph", capture)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: synchronized.append(True))
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(len(calls)))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
     ready = False
     calls = []
@@ -68,9 +70,12 @@ def test_ready_warmup_capture_replay_and_output_cloning(monkeypatch):
     wrapped = Graphed(update, lambda: ready)
     assert wrapped()[0].item() == 1
     assert wrapped.calls == 0
+    assert not synchronized and not emptied
     ready = True
     for expected in (2, 3, 4):
         assert wrapped()[0].item() == expected
+        assert len(synchronized) == len(emptied) == 1
+        assert emptied == [1]  # cleanup precedes the first warmup update
     assert len(streams) == 2  # one persistent warmup stream
     assert streams[1].waits == [current] * 3
     assert current.waits == [streams[1]] * 3
@@ -80,6 +85,30 @@ def test_ready_warmup_capture_replay_and_output_cloning(monkeypatch):
     assert len(calls) == 5
     assert len(graphs) == 1 and graphs[0].replays == 2
     assert captured == graphs
-    assert len(synchronized) == 2 and len(emptied) == 1
+    assert len(synchronized) == 3 and len(emptied) == 2  # first warmup, then the original capture cleanup
+    assert emptied == [1, 4]
     first[0].fill_(-1)
     assert second[0].item() == wrapped.out[0].item() == 5
+
+
+def test_collection_clears_setup_cache_once_before_first_simulation_step(monkeypatch):
+    tree = ast.parse((Path(__file__).parents[1] / "src/blinkmimic/train.py").read_text())
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "collect_graphed_step")
+    # The simulator imports are only needed when the later capture branch runs.
+    monkeypatch.setitem(sys.modules, "warp", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mjlab.sim.sim_data", SimpleNamespace(TorchArray=object))
+    events = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+
+    def collect_core():
+        events.append("simulate")
+        return {"reward": torch.ones(1)}
+
+    ns = dict(torch=torch, CG={"calls": 0}, obs_hist=torch.zeros(2, 3, 4),
+              env=SimpleNamespace(f=torch.zeros(2), ep_step=torch.zeros(2), a_prev=torch.zeros(2, 23)),
+              buffer=SimpleNamespace(advance_host=lambda: events.append("advance")), _collect_core=collect_core)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "train.py", "exec"), ns)
+    for _ in range(3):
+        assert ns["collect_graphed_step"]()["reward"].item() == 1
+    assert events == ["synchronize", "empty_cache", "simulate", "advance", "simulate", "advance", "simulate", "advance"]

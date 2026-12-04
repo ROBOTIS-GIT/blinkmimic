@@ -49,6 +49,8 @@ class RobotSpec:
     njmax: int = 500
     nconmax: int = 128
     """MuJoCo-Warp constraint / contact capacity per world."""
+    nccdmax: int | None = None
+    """CCD workspace capacity per world; None retains MuJoCo-Warp's contact capacity."""
 
     foot_contact_z: float = 0.045
     """Level sole depth below the ankle origin plus 10 mm of contact clearance (m)."""

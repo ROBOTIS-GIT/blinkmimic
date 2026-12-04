@@ -8,6 +8,8 @@ reference-motion states drawn by return-based bin sampling (SuperMimic paper App
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import mujoco_warp as mjwarp
 import warp as wp
@@ -60,6 +62,25 @@ DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
+@dataclass(kw_only=True)
+class TrackingSimulationCfg(SimulationCfg):
+    nccdmax: int | None = None
+
+
+class TrackingSimulation(Simulation):
+    def create_graph(self) -> None:
+        # MJLab 1.6.1 does not expose nccdmax. Warp allocates CCD workspaces during
+        # capture from this scalar capacity, so apply it before initial capture
+        # and every DR recapture without replacing MJLab's data initialization.
+        nccdmax = getattr(self.cfg, "nccdmax", None)
+        if nccdmax is not None:
+            capacity = self.num_envs * nccdmax
+            if not 0 <= capacity <= self.wp_data.naconmax:
+                raise ValueError("nccdmax must be between zero and the contact capacity per world")
+            self.wp_data.naccdmax = capacity
+        super().create_graph()
+
+
 def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
     return SceneCfg(
         num_envs=num_envs,
@@ -69,10 +90,11 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
     )
 
 
-def make_sim(robot: RobotSpec) -> SimulationCfg:
-    return SimulationCfg(
+def make_sim(robot: RobotSpec) -> TrackingSimulationCfg:
+    return TrackingSimulationCfg(
         njmax=robot.njmax,
         nconmax=robot.nconmax,
+        nccdmax=robot.nccdmax,
         mujoco=MujocoCfg(
             timestep=PHYSICS_DT,
             integrator="implicitfast",
@@ -97,7 +119,7 @@ class TrackingSim:
         exactly on the reference)."""
         self.device = device
         self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
-        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
+        self.sim = TrackingSimulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-from dataclasses import fields
+from dataclasses import fields, replace
 import json
 import math
 import os
@@ -18,6 +18,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 parser = argparse.ArgumentParser()
 parser.add_argument("--robot", type=str, default="g1", help="robot package under blinkmimic/ (g1)")
 parser.add_argument("--num_envs", type=int, default=4096)
+parser.add_argument("--nccdmax", type=int, default=None,
+                    help="CCD workspace capacity per world for training and eprobe (default: simulator capacity)")
 parser.add_argument("--no_body_cache", action="store_true",
                     help="compute reference body states on demand to save memory for large motion sets (adds FK work)")
 parser.add_argument("--iterations", type=int, default=320_000)
@@ -108,6 +110,9 @@ parser.add_argument("--eprobe_async", type=int, default=0,
                          "launched per iteration, with a snapshot of the EMA policy taken when the sweep starts; its failures "
                          "update the focus distribution once the last step has run (ceil(steps / this) + 1 iterations later "
                          "instead of at once). 0 = off")
+parser.add_argument("--eprobe_main_stream", action="store_true",
+                    help="with --eprobe_async: replay probe steps on the training CUDA stream instead of a side stream; "
+                         "trades training/probe overlap for potentially lower memory use")
 # ---- systems (wall-clock only; the same updates up to floating-point rounding) ----
 parser.add_argument("--collect_graph", action="store_true",
                     help="engineering, with --graph_early: one collection step up to the episode ends (observation, policy "
@@ -167,6 +172,8 @@ os.makedirs(args.log_dir, exist_ok=True)
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
 robot = get_robot(args.robot)
+if args.nccdmax is not None:
+    robot = replace(robot, nccdmax=args.nccdmax)
 J = robot.num_joints
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, cache_bodies=not args.no_body_cache)
@@ -355,6 +362,8 @@ def collect_graphed_step():
 
     global obs_hist
     if CG["calls"] == 0:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()  # release setup caches before Warp instantiates its first step graph
         CG.update(obs_hist=obs_hist.clone(), f=env.f.clone(), ep_step=env.ep_step.clone(), a_prev=env.a_prev.clone())
         env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
     CG["calls"] += 1
@@ -462,7 +471,9 @@ if EPROBE:
     assert pi_avg is not None, "--eprobe_share sweeps the EMA policy: needs --pi_ema"
     assert not args.eprobe_async or args.eprobe_graph, "--eprobe_async needs --eprobe_graph"
     EP_PI = copy.deepcopy(pi_avg.module) if args.eprobe_async else pi_avg.module  # sweep policy (async: a snapshot)
-    EP_SIDE, EP_ASYNC, ITER_NOW = (torch.cuda.Stream() if args.eprobe_async else None), {}, [0]
+    EP_SIDE = ((torch.cuda.current_stream() if args.eprobe_main_stream else torch.cuda.Stream())
+               if args.eprobe_async else None)
+    EP_ASYNC, ITER_NOW = {}, [0]
     penv = TrackingSim(make_sim(robot), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False)
     EP_FAIL = torch.zeros(motion.num_bins, device=dev)  # decayed counts of first failures per bin
     # bin b -> the next bin of the same clip (or itself at the clip end): walking it --eprobe_win times spreads a failure
@@ -606,7 +617,7 @@ def eprobe_burst(it):
 @torch.no_grad()
 def eprobe_async_tick(launch):
     """--eprobe_async, per iteration: launch=False: if the running sweep's last steps were launched in an earlier iteration,
-    wait for them and apply its failures; launch=True: launch the next steps of the running sweep on the side stream."""
+    wait for them and apply its failures; launch=True: launch the next steps of the running sweep on the selected stream."""
     if not EP_ASYNC:
         return
     if not launch:
@@ -617,7 +628,7 @@ def eprobe_async_tick(launch):
         return
     if EP_ASYNC["left"] == 0:
         return
-    if EP_ASYNC.pop("first", False):
+    if EP_ASYNC.pop("first", False) and not args.eprobe_main_stream:
         EP_SIDE.wait_stream(torch.cuda.current_stream())  # the reset, static inputs and policy snapshot
     k = min(args.eprobe_async, EP_ASYNC["left"])
     with torch.cuda.stream(EP_SIDE):
