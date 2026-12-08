@@ -153,6 +153,7 @@ import torch
 from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
 from blinkmimic.sampling_bins import ProbeCycle, probe_distribution, record_probe_failures
+from blinkmimic.eprobe import probe_tiles, sweep_bounds, sweep_decay
 from blinkmimic.env import PHYSICS_DT, TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
@@ -463,8 +464,7 @@ else:
 
 EPROBE = args.eprobe_share > 0  # --eprobe_share; off: code path and random stream unchanged
 if EPROBE:
-    EP_TILE = torch.cat([torch.arange(int(motion.clip_start[c]), int(motion.clip_end[c]) - 1, args.eprobe_tile)
-                         for c in range(len(motion.names))]).to(dev)  # fmt: skip
+    EP_TILE = probe_tiles(motion.clip_start, motion.clip_end, args.eprobe_tile).to(dev)
     EP_TILE_ALL = EP_TILE
     EP_CYCLE = (ProbeCycle(len(EP_TILE), args.eprobe_max, dev, args.seed + start_it)
                 if 0 < args.eprobe_max < len(EP_TILE) else None)
@@ -592,13 +592,9 @@ def eprobe_burst(it):
     if EP_CYCLE is not None:
         indices, EP_COUNT = EP_CYCLE.next()
         EP_TILE = EP_TILE_ALL[indices]
-    cid = m.clip_id[EP_TILE]
     lead = int(torch.randint(args.eprobe_lead_min, args.eprobe_lead_max + 1, (1,)))
-    f0 = torch.maximum(EP_TILE - lead, m.clip_start[cid])
-    # a probe is done at its tile end or at the clip's last frame (the full evaluation also checks the last transition);
-    # finished probes keep stepping with the frame capped so that f + 1 stays in the clip
-    stop = torch.minimum(EP_TILE + args.eprobe_tile, m.clip_end[cid])
-    fcap = torch.minimum(stop, m.clip_end[cid] - 1)
+    # the full evaluation also checks a clip's last transition
+    f0, stop, fcap = sweep_bounds(EP_TILE, lead, m.clip_id[EP_TILE], m.clip_start, m.clip_end, args.eprobe_tile)
     ids = torch.arange(P, device=dev)
     penv.done_eval[:] = False
     penv.failed_eval[:] = False
@@ -648,9 +644,7 @@ def eprobe_finish(it, lead, t0, fail_f):
     m, P = motion, EP_COUNT
     fail_f = fail_f[:P]
     fb = m.frame_bin[fail_f[fail_f >= 0]]
-    # Over one complete cycle the decay factors multiply to the original decay.
-    # Partial sweeps use different policy snapshots, so this remains an approximation.
-    decay = args.eprobe_decay if EP_CYCLE is None else args.eprobe_decay ** (P / len(EP_TILE_ALL))
+    decay = sweep_decay(args.eprobe_decay, P, len(EP_TILE_ALL), EP_CYCLE is not None)
     record_probe_failures(EP_FAIL, fb, decay)
     if EP_FAIL.sum() > 0:
         env.set_focus(probe_distribution(EP_FAIL, EP_NEXT, args.eprobe_win), args.eprobe_share)

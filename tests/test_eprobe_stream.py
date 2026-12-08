@@ -10,6 +10,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from blinkmimic.eprobe import probe_tiles, sweep_bounds, sweep_decay
+
+# train.py imports these; tests that execute its blocks provide them the same way.
+EPROBE_HELPERS = dict(probe_tiles=probe_tiles, sweep_bounds=sweep_bounds, sweep_decay=sweep_decay)
+
 
 TRAIN = ast.parse((Path(__file__).parents[1] / "src/blinkmimic/train.py").read_text())
 
@@ -60,7 +65,7 @@ def test_stream_choice_and_deferred_failure_delivery(monkeypatch, main_stream, a
                  and isinstance(n.test, ast.Name) and n.test.id == "EPROBE")
     tick = next(n for n in TRAIN.body if isinstance(n, ast.FunctionDef) and n.name == "eprobe_async_tick")
     failures = torch.tensor([3, -1])
-    ns = dict(torch=torch, copy=copy, EPROBE=True, dev="cpu", start_it=0,
+    ns = dict(**EPROBE_HELPERS, torch=torch, copy=copy, EPROBE=True, dev="cpu", start_it=0,
               args=SimpleNamespace(eprobe_tile=10, eprobe_max=0, seed=0, eprobe_graph=True,
                                    eprobe_async=async_steps, eprobe_main_stream=main_stream),
               motion=SimpleNamespace(names=["a"], clip_start=torch.tensor([0]), clip_end=torch.tensor([20]),

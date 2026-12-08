@@ -5,6 +5,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from blinkmimic.eprobe import probe_tiles, sweep_bounds, sweep_decay
+
+# train.py imports these; tests that execute its blocks provide them the same way.
+EPROBE_HELPERS = dict(probe_tiles=probe_tiles, sweep_bounds=sweep_bounds, sweep_decay=sweep_decay)
+
 from blinkmimic.sampling_bins import ProbeCycle, probe_distribution, record_probe_failures
 
 
@@ -15,7 +20,7 @@ def test_unlimited_or_unneeded_limit_keeps_original_tiles_and_random_stream(limi
                  and isinstance(n.test, ast.Name) and n.test.id == "EPROBE")
     motion = SimpleNamespace(names=["a", "b"], clip_start=torch.tensor([0, 30]),
                              clip_end=torch.tensor([29, 59]), num_bins=2, bin_clip=torch.tensor([0, 1]))
-    ns = dict(torch=torch, EPROBE=True, motion=motion, dev="cpu", ProbeCycle=ProbeCycle, start_it=0,
+    ns = dict(**EPROBE_HELPERS, torch=torch, EPROBE=True, motion=motion, dev="cpu", ProbeCycle=ProbeCycle, start_it=0,
               args=SimpleNamespace(eprobe_tile=10, eprobe_max=limit, seed=0, eprobe_async=0),
               pi_avg=SimpleNamespace(module=object()), robot=None, mdp=None,
               TrackingSim=lambda *a, **k: None, make_sim=lambda r: None)
@@ -55,7 +60,7 @@ def test_partial_sweep_discards_padding_and_decays_by_coverage():
     counts = torch.tensor([10., 0.])
     motion = SimpleNamespace(frame_bin=torch.tensor([0, 1]), clip_id=torch.tensor([0, 1]),
                              names=["a", "b"], clip_start=torch.tensor([0, 1]))
-    ns = dict(torch=torch, motion=motion, EP_FAIL=counts, EP_COUNT=4, EP_CYCLE=object(),
+    ns = dict(**EPROBE_HELPERS, torch=torch, motion=motion, EP_FAIL=counts, EP_COUNT=4, EP_CYCLE=object(),
               EP_TILE_ALL=torch.arange(10), EP_NEXT=torch.tensor([0, 1]), ITER_NOW=[0],
               args=SimpleNamespace(eprobe_decay=.7, eprobe_share=.15, eprobe_win=0, eprobe_async=0),
               time=SimpleNamespace(time=lambda: 0.), env=SimpleNamespace(set_focus=lambda *args: None),
